@@ -46,7 +46,7 @@ import pwem.convert.atom_struct
 import xmipp3
 
 from validationReport import reportHistogram, readGuinier, reportMultiplePlots, reportPlot, isHomogeneous, safeNeg, get_env_bool, get_env_int
-from resourceManager import waitOutput, sendToSlurm, waitUntilFinishes, createScriptForSlurm, checkIfJobFinished, computePhenixMemory, computeFourierMemory
+from resourceManager import waitOutput, sendToSlurm, waitUntilFinishes, createScriptForSlurm, checkIfJobFinished, submitSlurmScriptAndWait, computePhenixMemory, computeFourierMemory
 
 import configparser
 
@@ -963,13 +963,8 @@ def guinierModel(project, report, protImportMap, protConvert, protCreateHardMask
     else:
         cmd = f'{"bash " + containerized_launcher_path if containerized else scipion3} xmipp_volume_correct_bfactor {args}'
         randomInt = int(datetime.now().timestamp()) + randint(0, 1000000)
-        slurmScriptPath = createScriptForSlurm('xmipp_volume_correct_bfactor_levelA_' + str(randomInt), report.getReportDir(), cmd, memory=computeFourierMemory(*protConvert.outputVolume.getDim()), priority=priority)
-        # send job to queue
-        subprocess.Popen('sbatch %s' % slurmScriptPath, shell=True)
-        # check if job has finished
-        while True:
-            if checkIfJobFinished('xmipp_volume_correct_bfactor_levelA_' + str(randomInt)):
-                break
+        # send job to queue and wait (resubmitted with more memory if OOM-killed)
+        slurmScriptPath = submitSlurmScriptAndWait('xmipp_volume_correct_bfactor_levelA_' + str(randomInt), report.getReportDir(), cmd, memory=computeFourierMemory(*protConvert.outputVolume.getDim()), priority=priority)
         sleep(120)
 
     dinv2, lnFMap, _ = readGuinier(os.path.join(report.getReportDir() if not use_slurm else os.path.dirname(slurmScriptPath), 'sharpenedMap.mrc') + '.guinier')

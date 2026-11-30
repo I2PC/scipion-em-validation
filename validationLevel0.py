@@ -44,7 +44,7 @@ from validationReport import readMap, readGuinier, latexEnumerate, calculateSha2
 
 import xmipp3
 
-from resourceManager import sendToSlurm, waitOutput, skipSlurm, waitOutputFile, waitUntilFinishes, createScriptForSlurm, checkIfJobFinished, computeImportMemory, computeMaskMemory, computeLocBfactorMemory, computeFourierMemory
+from resourceManager import sendToSlurm, waitOutput, skipSlurm, waitOutputFile, waitUntilFinishes, createScriptForSlurm, checkIfJobFinished, submitSlurmScriptAndWait, computeImportMemory, computeMaskMemory, computeLocBfactorMemory, computeFourierMemory
 
 import configparser
 
@@ -742,14 +742,9 @@ is between 0 and 300 \AA$^2$.
     else:
         cmd = f'{"bash " + containerized_launcher_path if containerized else scipion3} xmipp_volume_correct_bfactor {args}'
         randomInt = int(datetime.now().timestamp()) + randint(0, 1000000)
-        slurmScriptPath = createScriptForSlurm('xmipp_volume_correct_bfactor_level0_' + str(
+        # send job to queue and wait (resubmitted with more memory if OOM-killed)
+        slurmScriptPath = submitSlurmScriptAndWait('xmipp_volume_correct_bfactor_level0_' + str(
             randomInt), report.getReportDir(), cmd, memory=computeFourierMemory(*map.getDim()), priority=priority)
-        # send job to queue
-        subprocess.Popen('sbatch %s' % slurmScriptPath, shell=True)
-        # check if job has finished
-        while True:
-            if checkIfJobFinished('xmipp_volume_correct_bfactor_level0_' + str(randomInt)):
-                break
         sleep(120)
         with open(slurmScriptPath.replace('.sh', '.job.err'), 'r') as slurmOutputFile:
             outputLines = slurmOutputFile.read().split('\n')
