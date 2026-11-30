@@ -43,7 +43,7 @@ from validationReport import readMap, calculateSha256, CDFFromHistogram, CDFperc
     radialPlot, reportMultiplePlots, reportHistogram, isHomogeneous, get_env_bool, get_env_int
 import xmipp3
 
-from resourceManager import waitOutput, waitOutputFile, sendToSlurm, waitUntilFinishes, createScriptForSlurm, checkIfJobFinished, computeFscFdrMemory
+from resourceManager import waitOutput, waitOutputFile, sendToSlurm, waitUntilFinishes, createScriptForSlurm, checkIfJobFinished, computeFscFdrMemory, computeImportMemory, computeFourierMemory, submitSlurmScriptAndWait
 
 import configparser
 
@@ -61,7 +61,7 @@ containerized_launcher_path = os.getenv('SCIPION_CONTAINER_LAUNCHER_PATH') or co
 use_virtual_display = get_env_bool('CHIMERA_USE_VIRTUAL_DISPLAY') or config['CHIMERA'].getboolean('USE_VIRTUAL_DISPLAY')
 virtual_display_port = get_env_int('CHIMERA_VIRTUAL_DISPLAY_PORT') or config['CHIMERA'].getint('VIRTUAL_DISPLAY_PORT')
 
-def importMap(project, label, fnMap, Ts, mapCoordX, mapCoordY, mapCoordZ, priority=False):
+def importMap(project, label, fnMap, Ts, mapCoordX, mapCoordY, mapCoordZ, priority=False, memory=None):
     Prot = pwplugin.Domain.importFromPlugin('pwem.protocols',
                                             'ProtImportVolumes', doRaise=True)
     fnDir, fnBase = os.path.split(fnMap)
@@ -83,7 +83,7 @@ def importMap(project, label, fnMap, Ts, mapCoordX, mapCoordY, mapCoordZ, priori
                                    samplingRate=Ts,
                                    setOrigCoord=False)
     if use_slurm:
-        sendToSlurm(prot, priority=True if priority else False)
+        sendToSlurm(prot, memory=memory, priority=True if priority else False)
     project.launchProtocol(prot)
     #waitOutput(project, prot, 'outputVolume')
     waitUntilFinishes(project, prot)
@@ -115,6 +115,7 @@ def globalResolution(project, report, label, protImportMap1, protImportMap2, res
     prot.referenceVolume.set(protImportMap2.outputVolume)
 
     if use_slurm:
+        # memory estimated centrally from the class + map size (resourceManager.MEMORY_PROFILES)
         sendToSlurm(prot, priority=True if priority else False)
     project.launchProtocol(prot)
     #waitOutput(project, prot, 'outputFSC')
@@ -350,8 +351,7 @@ distribution of the FSC of noise is calculated from the two maps.\\\\
     prot.mask.set(protMask.outputMask)
 
     if use_slurm:
-        fscFdrMemory = computeFscFdrMemory(*protImportMap1.outputVolume.getDim())
-        sendToSlurm(prot, memory=fscFdrMemory, priority=True if priority else False)
+        sendToSlurm(prot, priority=True if priority else False)
     project.launchProtocol(prot)
     #waitOutput(project, prot, 'outputFSC')
     waitUntilFinishes(project, prot)
@@ -608,13 +608,11 @@ This method (see this \\href{%s}{link} for more details) is based on a test hypo
             cmd += f' xvfb-run --server-num={virtual_display_port}'
         cmd = f'{cmd} {resmap} {args}'
         randomInt = int(datetime.now().timestamp()) + randint(0, 1000000)
-        slurmScriptPath = createScriptForSlurm('resmap_' + str(randomInt), report.getReportDir(), cmd, nTasks=int(n_mpis), priority=priority)
-        # send job to queue
-        subprocess.Popen('sbatch %s' % slurmScriptPath, shell=True)
-        # check if job has finished
-        while True:
-            if checkIfJobFinished('resmap_' + str(randomInt)):
-                break
+        # send job to queue and wait (resubmitted with more memory if OOM-killed)
+        slurmScriptPath = submitSlurmScriptAndWait('resmap_' + str(randomInt), report.getReportDir(), cmd,
+                                                   nTasks=int(n_mpis),
+                                                   memory=computeFourierMemory(*protImportMap1.outputVolume.getDim()),
+                                                   priority=priority)
         sleep(120)
 
     fnResMap = os.path.join(report.getReportDir() if not use_slurm else os.path.dirname(slurmScriptPath), "half1_ori_resmap.mrc")
