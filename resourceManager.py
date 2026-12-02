@@ -356,8 +356,9 @@ def computeLearnedProfiles(rows=None):
     voxels = float(r['voxels'])
     d = perClass.setdefault(cls, {'ok': [], 'oom': []})
     state = (r.get('state') or '')
-    if r.get('prot_status') == 'finished' and state == 'COMPLETED' and r.get('max_rss_mb') and \
-            r['max_rss_mb'] >= LEARN_MIN_RSS_MB:
+    # protocol finished OK (Slurm may still say FAILED if the batch script exits != 0 afterwards)
+    if r.get('prot_status') == 'finished' and not state.startswith(('OUT_OF_ME', 'CANCELLED')) and \
+            r.get('max_rss_mb') and r['max_rss_mb'] >= LEARN_MIN_RSS_MB:
       d['ok'].append(r['max_rss_mb'] * 1048576.0 / voxels / threads)
     elif state.startswith('OUT_OF_ME') and (r.get('req_mb') or 0) > BASE_MEMORY_MB and \
             (r.get('project'), r.get('prot_id'), cls) not in finishedKeys:
@@ -648,6 +649,22 @@ def _slurmJobState(jobId):
   except Exception:
     return None
 
+def _slurmJobNearMemoryLimit(jobId, fraction=0.7):
+  """ True if the running job's MaxRSS (sstat, no extra job step) is >= fraction of its requested
+  memory, or if it cannot be determined. Avoids an srun step every health check (fix 019). """
+  try:
+    req = _parseSlurmMemMB(subprocess.run(['sacct', '-j', str(jobId), '-X', '-n', '-P', '-o', 'ReqMem'],
+                                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                          timeout=60).stdout.decode().strip())
+    out = subprocess.run(['sstat', '-j', '%s.batch' % jobId, '-n', '-P', '-o', 'MaxRSS'],
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60)
+    rss = _parseSlurmMemMB(out.stdout.decode().strip().split('\n')[0]) if out.returncode == 0 else None
+    if not req or rss is None:
+      return True
+    return rss >= fraction * req
+  except Exception:
+    return True
+
 def _slurmJobOomKills(jobId):
   """ Number of oom_kill events in a RUNNING job's cgroups (job + all its steps), read from inside
   the allocation with srun --overlap. Works with cgroup v2 (memory.events, e.g. hertz-tres) and
@@ -715,8 +732,8 @@ class _JobHealth:
       return False
     self.goneSince = None
     if state.startswith('RUNNING'):
-      # (b) process OOM-killed inside a running job
-      kills = _slurmJobOomKills(jobId)
+      # (b) process OOM-killed inside a running job (only look when memory use is close to the limit)
+      kills = _slurmJobOomKills(jobId) if (self.oomSince or _slurmJobNearMemoryLimit(jobId)) else 0
       if kills:
         self.oomSince = self.oomSince or now
         if now - self.oomSince >= JOB_HUNG_OOM_GRACE:
@@ -829,6 +846,14 @@ def submitSlurmScriptAndWait(jobname, path, command, nTasks=1, cpusPerTask=1, me
   global LAST_MEMORY_FAILURE
   LAST_MEMORY_FAILURE = None
   className = jobname.rstrip('0123456789').rstrip('_') or jobname
+  if dims and all(dims):
+    learned = getLearnedProfiles().get(className)
+    if learned:
+      learnedMB = int(dims[0] * dims[1] * dims[2] * learned['bpv'] * MEMORY_SAFETY_MARGIN / (1024 ** 2))
+      if learnedMB > memory:
+        print("MEMORY: %s dims=%s -> %d MB (learned %s B/voxel, caller %d MB)"
+              % (className, tuple(dims), learnedMB, learned['bpv'], memory), flush=True)
+        memory = learnedMB
   memory = min(int(memory), MAX_JOB_MEMORY_MB)
   for attempt in range(oomRetries + 1):
     slurmScriptPath = createScriptForSlurm(jobname, path, command, nTasks=nTasks, cpusPerTask=cpusPerTask,
@@ -845,7 +870,8 @@ def submitSlurmScriptAndWait(jobname, path, command, nTasks=1, cpusPerTask=1, me
       # Phase 2 (b): a process inside the job was OOM-killed but the job keeps running
       if jobId and time.time() - lastCheck >= JOB_HEALTH_CHECK_SECONDS:
         lastCheck = time.time()
-        if (_slurmJobState(jobId) or '').startswith('RUNNING') and _slurmJobOomKills(jobId):
+        if (_slurmJobState(jobId) or '').startswith('RUNNING') and (oomSince or _slurmJobNearMemoryLimit(jobId)) \
+                and _slurmJobOomKills(jobId):
           oomSince = oomSince or time.time()
           if time.time() - oomSince >= JOB_HUNG_OOM_GRACE:
             print("HEALTH: Slurm job %s (%s) had an oom_kill and is still running after %d s; cancelling it"
