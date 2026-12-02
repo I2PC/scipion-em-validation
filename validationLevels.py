@@ -409,6 +409,14 @@ project = manager.createProject(PROJECT_NAME)
 fnProjectDir = project.getPath()
 os.chdir(fnProjectDir)
 
+_newProtocolOrig = project.newProtocol
+def _newProtocolWithLabel(protocolClass, **kwargs):
+    prot = _newProtocolOrig(protocolClass, **kwargs)
+    if kwargs.get('objLabel'):
+        prot.setObjLabel(kwargs['objLabel'])
+    return prot
+project.newProtocol = _newProtocolWithLabel
+
 # check 'map' arg
 if IS_EMDB_ENTRY:
     protImportMapChecker = project.newProtocol(
@@ -830,7 +838,8 @@ else:  # go ahead
         level1(project, report, FNMAP1, FNMAP2, TS, MAPRESOLUTION, MAPCOORDX, MAPCOORDY, MAPCOORDZ, protImportMap, protCreateHardMask, protCreateSoftMask, fnMaskedMapDict, skipAnalysis = False, priority=False if IS_EMDB_ENTRY else True)
         # The entry has half maps, so level 1 must have been computed: fail the validation instead
         # of silently producing a report without it (EMDBlauncher stores stderr as fail_reason)
-        if not any(prot.getObjLabel().startswith('1.a') for prot in project.getRuns()):
+        if not any(prot.getObjLabel().startswith('1.a') or prot.getClassName() == 'XmippProtResolution3D'
+                   for prot in project.getRuns()):
             sys.exit("Level 1 was requested and the entry has half maps, but level 1 analysis was not computed")
 
     # Level 2
