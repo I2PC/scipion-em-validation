@@ -964,7 +964,7 @@ def guinierModel(project, report, protImportMap, protConvert, protCreateHardMask
         cmd = f'{"bash " + containerized_launcher_path if containerized else scipion3} xmipp_volume_correct_bfactor {args}'
         randomInt = int(datetime.now().timestamp()) + randint(0, 1000000)
         # send job to queue and wait (resubmitted with more memory if OOM-killed)
-        slurmScriptPath = submitSlurmScriptAndWait('xmipp_volume_correct_bfactor_levelA_' + str(randomInt), report.getReportDir(), cmd, memory=computeFourierMemory(*protConvert.outputVolume.getDim()), priority=priority)
+        slurmScriptPath = submitSlurmScriptAndWait('xmipp_volume_correct_bfactor_levelA_' + str(randomInt), report.getReportDir(), cmd, memory=computeFourierMemory(*protConvert.outputVolume.getDim()), priority=priority, dims=protConvert.outputVolume.getDim())
         sleep(120)
 
     dinv2, lnFMap, _ = readGuinier(os.path.join(report.getReportDir() if not use_slurm else os.path.dirname(slurmScriptPath), 'sharpenedMap.mrc') + '.guinier')
