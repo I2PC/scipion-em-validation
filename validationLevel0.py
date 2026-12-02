@@ -744,7 +744,8 @@ is between 0 and 300 \AA$^2$.
         randomInt = int(datetime.now().timestamp()) + randint(0, 1000000)
         # send job to queue and wait (resubmitted with more memory if OOM-killed)
         slurmScriptPath = submitSlurmScriptAndWait('xmipp_volume_correct_bfactor_level0_' + str(
-            randomInt), report.getReportDir(), cmd, memory=computeFourierMemory(*map.getDim()), priority=priority)
+            randomInt), report.getReportDir(), cmd, memory=computeFourierMemory(*map.getDim()), priority=priority,
+            dims=map.getDim())
         sleep(120)
         with open(slurmScriptPath.replace('.sh', '.job.err'), 'r') as slurmOutputFile:
             outputLines = slurmOutputFile.read().split('\n')
