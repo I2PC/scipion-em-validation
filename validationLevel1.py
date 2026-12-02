@@ -612,7 +612,7 @@ This method (see this \\href{%s}{link} for more details) is based on a test hypo
         slurmScriptPath = submitSlurmScriptAndWait('resmap_' + str(randomInt), report.getReportDir(), cmd,
                                                    nTasks=int(n_mpis),
                                                    memory=computeFourierMemory(*protImportMap1.outputVolume.getDim()),
-                                                   priority=priority)
+                                                   priority=priority, dims=protImportMap1.outputVolume.getDim())
         sleep(120)
 
     fnResMap = os.path.join(report.getReportDir() if not use_slurm else os.path.dirname(slurmScriptPath), "half1_ori_resmap.mrc")
