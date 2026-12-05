@@ -38,7 +38,7 @@ def get_env_int(var_name, default=None):
         return default
 
 config = configparser.ConfigParser()
-config.read(os.path.join(os.path.dirname(__file__), 'config.yaml'))
+config.read([os.path.join(os.path.dirname(__file__), 'config.yaml'), os.path.join(os.path.dirname(__file__), 'config_dev.yaml')])
 max_mem_to_use = get_env_int('CHIMERA_MAX_MEM_TO_USE') or config['CHIMERA'].getint('MAX_MEM_TO_USE')
 max_voxels_to_open = get_env_int('CHIMERA_MAX_VOXELS') or config['CHIMERA'].getint('MAX_VOXELS')
 use_virtual_display = get_env_bool('CHIMERA_USE_VIRTUAL_DISPLAY') or config['CHIMERA'].getboolean('USE_VIRTUAL_DISPLAY')
@@ -518,6 +518,13 @@ class ValidationReport:
         self.fhSummary.write(toWrite)
 
     def write(self,msg):
+        if ERROR_MESSAGE_PROTOCOL_FAILED in msg:
+            # If the protocol that just failed ran out of memory even at the per-job cap, say so
+            # (fixes/017-memoria-global-slurm.md)
+            from resourceManager import memoryFailureMessage
+            reason = memoryFailureMessage()
+            if reason:
+                msg = msg.replace(ERROR_MESSAGE_PROTOCOL_FAILED, ERROR_MESSAGE_PROTOCOL_FAILED + reason, 1)
         self.fh.write(msg)
         self.fh.flush()
 
