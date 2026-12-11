@@ -4,7 +4,7 @@ Per-entry summary for 3DBioNotes (BWS).
 Reads what VRS produces for one EMDB entry and writes a small JSON with:
   - the input data (declared resolution, sampling),
   - local resolution statistics per method (from the <Method>.atom.pdb / <Method>.atom.cif files),
-  - the local resolution consensus (same rule as original EMV; needs at least 2 methods),
+  - the local resolution consensus (same rule as original EMV; with a single method, its values),
   - the per-residue JSON files available for the viewer tracks.
 
 Nothing is recomputed: it only reads files produced by the validation.
@@ -12,7 +12,7 @@ Nothing is recomputed: it only reads files produced by the validation.
 Which data exist depends on how the entry was launched (EMDBlauncher.py --level=...):
   - 0 or 0,1: no atomic model, no per-residue data -> no summary.
   - 0,A: DeepRes (level 0, only for resolutions in 2-13 A), MapQ and DAQ. MonoRes/BlocRes are level 1
-    and FSC-Q needs half maps, so there is a single local resolution method and no consensus.
+    and FSC-Q needs half maps, so the consensus comes from DeepRes only (n_methods = 1).
   - 0,1,A: DeepRes, MonoRes, BlocRes, FSC-Q, MapQ and DAQ.
   - User uploads (web): the BWS conversion is only done for EMDB entries -> no summary.
 
@@ -38,8 +38,6 @@ logger = logging.getLogger(__name__)
 
 SUMMARY_VERSION = 2
 
-# The consensus is the EMV rule over several methods; with a single method it is not a consensus
-MIN_CONSENSUS_METHODS = 2
 
 # Local resolution methods used for the consensus: section in intermediateData.json -> Scipion protocol
 LOCAL_RESOLUTION_METHODS = {
@@ -128,16 +126,18 @@ def method_stats(atom_pdb_path, nyquist):
 def consensus(methods):
     """
     EMV rule: median of the method medians, minimum q25 and maximum q75.
-    With two methods the median is the mean of both. None with fewer than MIN_CONSENSUS_METHODS
-    (e.g. level 0,A entries, where only DeepRes is available).
+    With two methods the median is the mean of both; with one method (e.g. level 0,A entries, where only
+    DeepRes is available) it is that method's values. n_methods tells how many methods it combines.
+    None only if there is no local resolution method at all.
     """
-    if len(methods) < MIN_CONSENSUS_METHODS:
+    if not methods:
         return None
     return {
         "median": round(statistics.median(m["median"] for m in methods.values()), 4),
         "q25": min(m["q25"] for m in methods.values()),
         "q75": max(m["q75"] for m in methods.values()),
         "methods": sorted(methods),
+        "n_methods": len(methods),
     }
 
 
