@@ -1,4 +1,5 @@
 import os
+import time
 import requests
 import urllib.request
 import gzip
@@ -84,25 +85,84 @@ def has_halfmaps(emdbid):
         return False
     return True
 
+# Mirrors with the same layout (structures/EMD-XXXXX/other/<file>). The EBI FTP
+# may refuse connections under load (fix 022), so fall back to the wwPDB mirror.
+HALFMAP_MIRRORS = [
+    'https://ftp.ebi.ac.uk/pub/databases/emdb/structures/EMD-%s/other/%s',
+    'https://files.wwpdb.org/pub/emdb/structures/EMD-%s/other/%s',
+]
+
+
+def _get_json_with_retries(url, attempts=5, timeout=60):
+    """GET a JSON document retrying with exponential backoff (fix 022)."""
+    last_error = None
+    for attempt in range(attempts):
+        try:
+            response = requests.get(url, timeout=timeout)
+            response.raise_for_status()
+            return response.json()
+        except (requests.RequestException, ValueError) as e:
+            last_error = e
+            wait = min(10 * 2 ** attempt, 120)
+            print("Request to %s failed (%s). Retry %d/%d in %ds" % (url, e, attempt + 1, attempts, wait))
+            time.sleep(wait)
+    raise last_error
+
+
+def _download_file(url, dest, timeout=120, chunk=1024 * 1024):
+    """Streams url into dest and checks that the size matches Content-Length."""
+    tmp = dest + '.part'
+    with requests.get(url, stream=True, timeout=timeout) as response:
+        response.raise_for_status()
+        expected = response.headers.get('Content-Length')
+        received = 0
+        with open(tmp, 'wb') as f:
+            for block in response.iter_content(chunk_size=chunk):
+                f.write(block)
+                received += len(block)
+    if expected is not None and received != int(expected):
+        os.remove(tmp)
+        raise IOError("incomplete download: got only %d out of %s bytes" % (received, expected))
+    os.replace(tmp, dest)
+
+
+def download_file_with_mirrors(emdbid, map_gz_name, dest, rounds=4):
+    """
+    Downloads an EMDB 'other' file trying every mirror in each round, with
+    exponential backoff between rounds (fix 022).
+    """
+    last_error = None
+    for rnd in range(rounds):
+        for template in HALFMAP_MIRRORS:
+            map_url = template % (emdbid, map_gz_name)
+            print('Downloading file from %s' % map_url)
+            try:
+                _download_file(map_url, dest)
+                return
+            except (requests.RequestException, IOError, OSError) as e:
+                last_error = e
+                print('Download failed (%s)' % e)
+        wait = min(15 * 2 ** rnd, 180)
+        print('All mirrors failed, round %d/%d. Retrying in %ds' % (rnd + 1, rounds, wait))
+        time.sleep(wait)
+    raise last_error
+
+
 def download_emdb_halfmaps(emdbid, directory):
     """
     Downloads half-maps associated to an EMDB map
     """
     url_supplement_info_rest_api = 'https://www.ebi.ac.uk/emdb/api/entry/supplement/%s' % emdbid
-    json_results = requests.get(url_supplement_info_rest_api).json()
+    json_results = _get_json_with_retries(url_supplement_info_rest_api)
     half_maps = [json_results['interpretation']['half_map_list']['half_map'][0]['file'], json_results['interpretation']['half_map_list']['half_map'][1]['file']]
-
-    url_ftp_other = 'https://ftp.ebi.ac.uk/pub/databases/emdb/structures/EMD-%s/other/%s'
 
     print("Downloading associated halfmaps...")
 
     for map_gz_name in half_maps:
-        map_url = url_ftp_other % (emdbid, map_gz_name)
         map_name = map_gz_name.replace('.gz', '')
         noCompressName = os.path.join(directory, map_name)
         compressName = os.path.join(directory, map_gz_name)
-        print('Downloading file from %s' % map_url)
-        urllib.request.urlretrieve(map_url, filename=compressName)
+        download_file_with_mirrors(emdbid, map_gz_name, compressName)
         gunzip(compressName, noCompressName)
 
     return half_maps
