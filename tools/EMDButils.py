@@ -86,7 +86,7 @@ def has_halfmaps(emdbid):
     return True
 
 # Mirrors with the same layout (structures/EMD-XXXXX/other/<file>). The EBI FTP
-# may refuse connections under load (fix 022), so fall back to the wwPDB mirror.
+# may refuse connections under load, so fall back to the wwPDB mirror.
 HALFMAP_MIRRORS = [
     'https://ftp.ebi.ac.uk/pub/databases/emdb/structures/EMD-%s/other/%s',
     'https://files.wwpdb.org/pub/emdb/structures/EMD-%s/other/%s',
@@ -94,7 +94,7 @@ HALFMAP_MIRRORS = [
 
 
 def _get_json_with_retries(url, attempts=5, timeout=60):
-    """GET a JSON document retrying with exponential backoff (fix 022)."""
+    """GET a JSON document retrying with exponential backoff."""
     last_error = None
     for attempt in range(attempts):
         try:
@@ -129,7 +129,7 @@ def _download_file(url, dest, timeout=120, chunk=1024 * 1024):
 def download_file_with_mirrors(emdbid, map_gz_name, dest, rounds=4):
     """
     Downloads an EMDB 'other' file trying every mirror in each round, with
-    exponential backoff between rounds (fix 022).
+    exponential backoff between rounds.
     """
     last_error = None
     for rnd in range(rounds):
