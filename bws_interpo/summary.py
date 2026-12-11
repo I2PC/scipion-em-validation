@@ -26,20 +26,24 @@ logger = logging.getLogger(__name__)
 
 SUMMARY_VERSION = 1
 
-# Local resolution methods used for the consensus: section in intermediateData.json
+# Local resolution methods used for the consensus: section in intermediateData.json -> Scipion protocol
 LOCAL_RESOLUTION_METHODS = {
     "deepRes": "XmippProtDeepRes",
     "monoRes": "XmippProtMonoRes",
     "blocRes": "BsoftProtBlocres",
 }
 
-# Per-residue JSON files for the viewer tracks: track
+# Per-residue JSON files for the viewer tracks: track -> Scipion protocol
 TRACK_PROTOCOLS = {
     **LOCAL_RESOLUTION_METHODS,
     "FSCQ": "XmippProtValFit",
 }
 
 TRACK_JSON_RE = re.compile(r"^(?P<protocol>[A-Za-z0-9]+)_(?P<emdb>EMD-\d+)_(?P<pdb>[A-Za-z0-9]+)\.json$")
+
+# MapQ and DAQ are exported with the EMV naming: emd_<n>_pdb_<pdb>_emv_<mapq|daq>.json
+EMV_JSON_RE = re.compile(r"^emd_(?P<emdb>\d+)_pdb_(?P<pdb>[A-Za-z0-9]+)_emv_(?P<track>mapq|daq)\.json$")
+EMV_TRACKS = {"mapq": "MapQ", "daq": "DAQ"}
 
 
 def read_intermediate_params(entry_dir, section):
@@ -124,10 +128,14 @@ def find_tracks(entry_dir):
     tracks, emdb, pdb = {}, None, None
     for path in sorted(Path(entry_dir).glob("*.json")):
         match = TRACK_JSON_RE.match(path.name)
-        if not match or match["protocol"] not in protocol_to_track:
+        if match and match["protocol"] in protocol_to_track:
+            tracks[protocol_to_track[match["protocol"]]] = path.name
+            emdb, pdb = match["emdb"], match["pdb"].lower()
             continue
-        tracks[protocol_to_track[match["protocol"]]] = path.name
-        emdb, pdb = match["emdb"], match["pdb"].lower()
+        match = EMV_JSON_RE.match(path.name)
+        if match:
+            tracks[EMV_TRACKS[match["track"]]] = path.name
+            emdb, pdb = emdb or "EMD-%s" % match["emdb"], pdb or match["pdb"].lower()
     return tracks, emdb, pdb
 
 
