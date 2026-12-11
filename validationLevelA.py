@@ -1049,7 +1049,7 @@ def estimateResolutionFromQ(avgQ):
     return realRoots[0]
 
 
-def mapq(project, report, protImportMap, protAtom, resolution, pdbdb_Id, priority=False):
+def mapq(project, report, protImportMap, protAtom, resolution, pdbdb_Id, fnModel=None, priority=False):
 
     secLabel = "sec:mapq"
     msg = \
@@ -1114,7 +1114,8 @@ have a Gaussian shape.\\\\
     input_file = qPdbFiles[0]
     # emd_26162_pdb_7txz_emv_mapq.json
     output_file = os.path.join(project.getPath(), "%s_pdb_%s_emv_mapq.json" % (emdb_Id.lower().replace('-','_'), pdbdb_Id.lower()))
-    json_file = convert_2_json(emdb_Id, pdbdb_Id, method='mapq', input_file=input_file, output_file=output_file)
+    json_file = convert_2_json(emdb_Id, pdbdb_Id, method='mapq', input_file=input_file, output_file=output_file,
+                               model_file=fnModel)
     saveIntermediateData(report.getReportDir(), 'MapQ', True, 'EMV json file', json_file, 'MapQ scores in EMV json format')
 
 
@@ -1461,7 +1462,7 @@ included in the overall EMRinger score above.
 
     saveIntermediateData(report.getReportDir(), 'EMRinger', True, '_emringer_plots', _emringer_plots, '_emringer_plots files')
 
-def daq(project, report, protImportMap, protAtom, resolution, pdbdb_Id, priority=False):
+def daq(project, report, protImportMap, protAtom, resolution, pdbdb_Id, fnModel=None, priority=False):
 
     secLabel = "sec:daq"
     msg = \
@@ -1533,7 +1534,8 @@ density feature corresponds to an aminoacid, atom, and secondary structure. Thes
     input_file = os.path.join(project.getPath(), prot._getPath('outputStructure.cif'))
     # emd_26162_pdb_7txz_emv_daq.json
     output_file = os.path.join(project.getPath(), "%s_pdb_%s_emv_daq.json" % (emdb_Id.lower().replace('-','_'), pdbdb_Id.lower()))
-    json_file = convert_2_json(emdb_Id, pdbdb_Id, method='daq', input_file=input_file, output_file=output_file)
+    json_file = convert_2_json(emdb_Id, pdbdb_Id, method='daq', input_file=input_file, output_file=output_file,
+                               model_file=fnModel)
     saveIntermediateData(report.getReportDir(), 'DAQ', True, 'EMV json file', json_file, 'DAQ scores in EMV json format')
 
     # get histogram
@@ -1710,11 +1712,11 @@ def levelA(project, report, EMDB_ID_NUM, protImportMap, FNMODEL, fnPdb, writeAto
                     if doMultimodel:
                         multimodel(project, report, protImportMap, fittedProtAtom, resolution, priority=priority)
                     guinierModel(project, report, protImportMap, protConvert, protCreateHardMask, resolution, priority=priority)
-                    mapq(project, report, protImportMap, fittedProtAtom, resolution, pdbdb_Id, priority=priority)
+                    mapq(project, report, protImportMap, fittedProtAtom, resolution, pdbdb_Id, fnModel=fnPdb, priority=priority)
                     emringer(project, report, protImportForPhenix, fittedProtAtom, resolution, priority=priority)
                     # DAQ must use the same (possibly docked/fitted) model as the rest of Level A: the
                     # original protAtom may lie outside the map box (e.g. EMD-31078, where Phenix had to
                     # dock it) and then DAQ silently returns 0.0 for every residue.
-                    daq(project, report, protImportMap, fittedProtAtom, resolution, pdbdb_Id, priority=priority)
+                    daq(project, report, protImportMap, fittedProtAtom, resolution, pdbdb_Id, fnModel=fnPdb, priority=priority)
 
     return protAtom
