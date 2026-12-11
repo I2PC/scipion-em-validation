@@ -35,8 +35,7 @@ import pyworkflow.plugin as pwplugin
 from pyworkflow.project import Manager
 from pyworkflow.utils.path import makePath, copyFile, cleanPath
 import pyworkflow.utils as pwutils
-from resourceManager import sendTo
-, waitOutput, waitUntilFinishes
+from resourceManager import sendToSlurm, waitOutput, waitUntilFinishes, computeImportMemory, computeMaskMemory
 from pwem.convert.atom_struct import AtomicStructHandler
 from validationReport import readMap, get_env_bool
 import json
@@ -47,10 +46,11 @@ import configparser
 
 from tools.utils import saveIntermediateData
 from bws_interpo.convert_eval_results import convert as convert_to_bws
+from bws_interpo.summary import write_summary as write_bws_summary
 
 
 config = configparser.ConfigParser()
-config.read(os.path.join(os.path.dirname(__file__), 'config.yaml'))
+config.read([os.path.join(os.path.dirname(__file__), 'config.yaml'), os.path.join(os.path.dirname(__file__), 'config_dev.yaml')])
 use_slurm = get_env_bool('QUEUE_USE_SLURM') or config['QUEUE'].getboolean('USE_SLURM')
 store_intermediate_data = get_env_bool('INTERMEDIATE_DATA_STORE_INTERMEDIATE_DATA') or config['INTERMEDIATE_DATA'].getboolean('STORE_INTERMEDIATE_DATA')
 intermediate_data_final_path = os.getenv('INTERMEDIATE_DATA_DEST_PATH') or config['INTERMEDIATE_DATA'].get('DEST_PATH')
@@ -274,6 +274,7 @@ if IS_EMDB_ENTRY:
         print("Results of 'does_map_exist':")
         print('Response code:', does_map_exist[1])
         print('Response text:', does_map_exist[2])
+        sys.exit("There is no EMDB map with code %s: %s" % (EMDB_ID_NUM, does_map_exist[2][:500]))
 else:
     PRIORITY_QUEUE = True
     for arg in sys.argv:
@@ -409,6 +410,14 @@ project = manager.createProject(PROJECT_NAME)
 fnProjectDir = project.getPath()
 os.chdir(fnProjectDir)
 
+_newProtocolOrig = project.newProtocol
+def _newProtocolWithLabel(protocolClass, **kwargs):
+    prot = _newProtocolOrig(protocolClass, **kwargs)
+    if kwargs.get('objLabel'):
+        prot.setObjLabel(kwargs['objLabel'])
+    return prot
+project.newProtocol = _newProtocolWithLabel
+
 # check 'map' arg
 if IS_EMDB_ENTRY:
     protImportMapChecker = project.newProtocol(
@@ -435,8 +444,15 @@ else:
                                                    samplingRate=TS,
                                                    setOrigCoord=False)
         protImportMapChecker.setObjLabel('check format - import map')
+MAP_COL, MAP_ROW, MAP_SEC = None, None, None
+if IS_EMDB_ENTRY:
+    # Also used later to tell a real 2D image stack apart from a 3D volume
+    # whose MRC header has ispg=0 (see level0()/importMap() in
+    # validationLevel0.py), so it is fetched regardless of use_slurm.
+    MAP_COL, MAP_ROW, MAP_SEC = EMDButils.get_map_dimensions(EMDB_ID_NUM)
 if use_slurm:
-    sendToSlurm(protImportMapChecker, priority=False if IS_EMDB_ENTRY else True)
+    importMemory = computeImportMemory(MAP_COL, MAP_ROW, MAP_SEC) if IS_EMDB_ENTRY else 8192
+    sendToSlurm(protImportMapChecker, memory=importMemory, priority=False if IS_EMDB_ENTRY else True)
 project.launchProtocol(protImportMapChecker)
 # waitOutput(project, protImportMapChecker, 'outputVolume')
 waitUntilFinishes(project, protImportMapChecker)
@@ -450,6 +466,18 @@ else:
         FNMAP = os.path.join(
             project.getPath(), protImportMapChecker.outputVolume.getFileName())
         MAPCOORDX, MAPCOORDY, MAPCOORDZ = protImportMapChecker.outputVolume.getShiftsFromOrigin()
+        # Scipion's EMDB import ignores the map axis order (MAPC/MAPR/MAPS) when setting the origin,
+        # so maps not stored as x/y/z get a wrong origin and the model ends up outside the map
+        # (e.g. EMD-31078). Take the origin from the map header instead.
+        headerOrigin = EMDButils.get_map_origin_xyz(FNMAP)
+        if headerOrigin is not None and \
+                np.linalg.norm(np.array(headerOrigin) - np.array([MAPCOORDX, MAPCOORDY, MAPCOORDZ])) > 0.1:
+            print("WARNING: origin from Scipion EMDB import (%s) does not match the map header "
+                  "taking the axis order into account (%s). Using the header origin."
+                  % ((MAPCOORDX, MAPCOORDY, MAPCOORDZ), headerOrigin))
+            MAPCOORDX, MAPCOORDY, MAPCOORDZ = headerOrigin
+            protImportMapChecker.outputVolume.setShiftsInOrigin(MAPCOORDX, MAPCOORDY, MAPCOORDZ)
+            protImportMapChecker._store()
         MAPCOORDX = -1 * MAPCOORDX
         MAPCOORDY = -1 * MAPCOORDY
         MAPCOORDZ = -1 * MAPCOORDZ
@@ -466,6 +494,8 @@ else:
                     project.getPath(), protImportMapChecker._getExtraPath(), fnMap1)
                 FNMAP2 = os.path.join(
                     project.getPath(), protImportMapChecker._getExtraPath(), fnMap2)
+            else:
+                sys.exit("Level 1 was requested and EMD-%s has half maps, but they could not be downloaded" % EMDB_ID_NUM)
 
     # check if we can have a proper mask with the threshold specified
     protCreateMaskChecker = project.newProtocol(pwplugin.Domain.importFromPlugin('xmipp3.protocols.protocol_preprocess', 'XmippProtCreateMask3D', doRaise=True),
@@ -476,15 +506,21 @@ else:
                                                 elementSize=math.ceil(2/TS)) # Dilation by 2A
     protCreateMaskChecker.setObjLabel('check proper mask')
     if use_slurm:
-        sendToSlurm(protCreateMaskChecker, priority=False if IS_EMDB_ENTRY else True)
+        maskMemory = computeMaskMemory(MAP_COL, MAP_ROW, MAP_SEC) if IS_EMDB_ENTRY else 8192
+        sendToSlurm(protCreateMaskChecker, memory=maskMemory, priority=False if IS_EMDB_ENTRY else True)
     project.launchProtocol(protCreateMaskChecker)
     waitUntilFinishes(project, protCreateMaskChecker)
 
-    M = readMap(protCreateMaskChecker.outputMask.getFileName()).getData()
-    totalMass = np.sum(M)
-    if not totalMass > 0:
+    # e.g. OOM in keepBiggest: report it instead of crashing on the missing outputMask
+    if protCreateMaskChecker.isFailed() or not hasattr(protCreateMaskChecker, 'outputMask'):
         wrongInputs['errors'].append({'param': 'threshold', 'value': MAPTHRESHOLD,
-                                     'cause': 'The mask obtained from the volume map is empty, try to lower the threshold value'})
+                                     'cause': 'The mask could not be computed from the volume map (protocol failed, see check proper mask logs)'})
+    else:
+        M = readMap(protCreateMaskChecker.outputMask.getFileName()).getData()
+        totalMass = np.sum(M)
+        if not totalMass > 0:
+            wrongInputs['errors'].append({'param': 'threshold', 'value': MAPTHRESHOLD,
+                                         'cause': 'The mask obtained from the volume map is empty, try to lower the threshold value'})
 
 if "1" in levels:
     # check 'map1' and 'map2' arg
@@ -507,7 +543,7 @@ if "1" in levels:
                                                     samplingRate=TS,
                                                     setOrigCoord=False)
         protImportMap1Checker.setObjLabel('check format - import half1')
-    if user_slurm:
+    if use_slurm:
         sendToSlurm(protImportMap1Checker, priority=False if IS_EMDB_ENTRY else True)
     project.launchProtocol(protImportMap1Checker)
     # waitOutput(project, protImportMap1Checker, 'outputVolume')
@@ -795,12 +831,17 @@ else:  # go ahead
     # Create report
     # Level 0
     from validationLevel0 import level0
-    protImportMap, protCreateHardMask, protCreateSoftMask, bfactor, protResizeMap, protCreateHardMaskFromResizedMap, protCreateSoftMaskFromResizedMap, fnMaskedMapDict = level0(project, report, FNMAP, FNMAP1, FNMAP2, TS, MAPTHRESHOLD, MAPRESOLUTION, MAPCOORDX, MAPCOORDY, MAPCOORDZ, skipAnalysis = True, priority=False if IS_EMDB_ENTRY else True)
+    protImportMap, protCreateHardMask, protCreateSoftMask, bfactor, protResizeMap, protCreateHardMaskFromResizedMap, protCreateSoftMaskFromResizedMap, fnMaskedMapDict = level0(project, report, FNMAP, FNMAP1, FNMAP2, TS, MAPTHRESHOLD, MAPRESOLUTION, MAPCOORDX, MAPCOORDY, MAPCOORDZ, skipAnalysis = False, priority=False if IS_EMDB_ENTRY else True, mapDimensions=(MAP_COL, MAP_ROW, MAP_SEC))
 
     # Level 1
     if "1" in levels:
         from validationLevel1 import level1
-        level1(project, report, FNMAP1, FNMAP2, TS, MAPRESOLUTION, MAPCOORDX, MAPCOORDY, MAPCOORDZ, protImportMap, protCreateHardMask, protCreateSoftMask, fnMaskedMapDict, skipAnalysis = True, priority=False if IS_EMDB_ENTRY else True)
+        level1(project, report, FNMAP1, FNMAP2, TS, MAPRESOLUTION, MAPCOORDX, MAPCOORDY, MAPCOORDZ, protImportMap, protCreateHardMask, protCreateSoftMask, fnMaskedMapDict, skipAnalysis = False, priority=False if IS_EMDB_ENTRY else True)
+        # The entry has half maps, so level 1 must have been computed: fail the validation instead
+        # of silently producing a report without it (EMDBlauncher stores stderr as fail_reason)
+        if not any(prot.getObjLabel().startswith('1.a') or prot.getClassName() == 'XmippProtResolution3D'
+                   for prot in project.getRuns()):
+            sys.exit("Level 1 was requested and the entry has half maps, but level 1 analysis was not computed")
 
     # Level 2
     if "2" in levels:
@@ -884,44 +925,44 @@ else:  # go ahead
     if IS_EMDB_ENTRY and "A" in levels:
         # Convert results to BWS compatible format
         print("Convert results to 3DBionotes format ...")
-        try:
-            deepres_json_path = convert_to_bws("XmippProtDeepRes", project_root=project.getPath(),
-                                               volume="deepRes_resolution_originalSize.vol")
-            if deepres_json_path:
-                saveIntermediateData(report.getReportDir(), 'deepRes', True,
-                                     'deepRes_resolution_json', str(deepres_json_path),
-                                     'deepRes resolutions in json format')
-        except Exception as e:
-            print(f"Failed to save DeepRes: {e}")
+        # (protocol, volume, intermediate data key, label)
+        # convert_to_bws writes <protocol>.atom.pdb (or <protocol>.atom.cif for models that do not fit the
+        # PDB format) with the value per atom, and the "(VRS)" json in the project root; both are registered
+        # so they are kept in hilbert-tres (the per-atom file is needed for the local resolution consensus)
+        bwsConversions = [
+            ("XmippProtDeepRes", "deepRes_resolution_originalSize.vol", 'deepRes', 'DeepRes'),
+            ("XmippProtMonoRes", "monoresResolutionMap.mrc", 'monoRes', 'MonoRes'),
+            ("BsoftProtBlocres", "resolutionMap.map", 'blocRes', 'BlocRes'),
+            ("XmippProtValFit", "diferencia.map", 'FSCQ', 'FSC-Q'),
+        ]
+        # MonoRes/BlocRes only exist with level 1, FSC-Q needs half maps, DeepRes needs 2-13 A
+        runClasses = {run.getClassName() for run in project.getRuns()}
+        for bwsProtocol, bwsVolume, dataKey, label in bwsConversions:
+            if bwsProtocol not in runClasses:
+                print(f"{label} was not run for this entry: nothing to convert")
+                continue
+            try:
+                json_path = convert_to_bws(bwsProtocol, project_root=project.getPath(), volume=bwsVolume)
+                if json_path:
+                    saveIntermediateData(report.getReportDir(), dataKey, True,
+                                         '%s_resolution_json' % dataKey, str(json_path),
+                                         '%s resolutions in json format' % dataKey)
+                for ext, fmt in (('pdb', 'pdb'), ('cif', 'mmCIF')):
+                    atom_path = os.path.join(project.getPath(), '%s.atom.%s' % (bwsProtocol, ext))
+                    if os.path.exists(atom_path):
+                        saveIntermediateData(report.getReportDir(), dataKey, True,
+                                             '%s_resolution_atom_%s' % (dataKey, ext), atom_path,
+                                             '%s value per atom (occupancy column) in %s format' % (dataKey, fmt))
+            except Exception as e:
+                print(f"Failed to save {label}: {e}")
 
+        # Per-entry summary for 3DBionotes (BWS): reads the files above plus the MapQ/DAQ EMV json
         try:
-            monores_json_path = convert_to_bws("XmippProtMonoRes", project_root=project.getPath(),
-                                               volume="monoresResolutionMap.mrc")
-            if monores_json_path:
-                saveIntermediateData(report.getReportDir(), 'monoRes', True,
-                                     'monoRes_resolution_json', str(monores_json_path),
-                                     'monoRes resolutions in json format')
+            summary_path = write_bws_summary(project.getPath(), levels=",".join(sorted(levels)))
+            if summary_path:
+                saveIntermediateData(report.getReportDir(), 'bws', True, 'summary', str(summary_path),
+                                     'Summary of the per-residue results for 3DBionotes in json format')
         except Exception as e:
-            print(f"Failed to save MonoRes: {e}")
-
-        try:
-            blocres_json_path = convert_to_bws("BsoftProtBlocres", project_root=project.getPath(),
-                                               volume="resolutionMap.map")
-            if blocres_json_path:
-                saveIntermediateData(report.getReportDir(), 'blocRes', True,
-                                     'blocRes_resolution_json', str(blocres_json_path),
-                                     'blocRes resolutions in json format')
-        except Exception as e:
-            print(f"Failed to save BlocRes: {e}")
-
-        try:
-            fscq_json_path = convert_to_bws("XmippProtValFit", project_root=project.getPath(),
-                                            volume="diferencia.map")
-            if fscq_json_path:
-                saveIntermediateData(report.getReportDir(), 'FSCQ', True,
-                                     'FSCQ_resolution_json', str(fscq_json_path),
-                                     'FSCQ resolutions in json format')
-        except Exception as e:
-            print(f"Failed to save FSC-Q: {e}")
+            print(f"Failed to save BWS summary: {e}")
 
     report.closeReport(MAPRESOLUTION, IS_TEST, store_intermediate_data, intermediate_data_final_path)

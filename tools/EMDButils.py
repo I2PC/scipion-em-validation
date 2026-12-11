@@ -1,4 +1,5 @@
 import os
+import time
 import requests
 import urllib.request
 import gzip
@@ -12,6 +13,13 @@ def does_map_exist(emdbid):
     print("Checking if EMD-%s exists..." % emdbid)
     response = requests.get(url_rest_api)
     if response.status_code == 200:
+        # Obsolete/withdrawn entries still answer 200 but have no map to download
+        try:
+            status = response.json()["admin"]["current_status"]["code"]["valueOf_"]
+        except Exception:
+            status = None
+        if status and status != 'REL':
+            return False, response.status_code, "EMD-%s is not released in EMDB (current status: %s)" % (emdbid, status)
         return True, response.status_code, response.text
     else:
         return False, response.status_code, response.text
@@ -41,6 +49,28 @@ def get_map_metadata(emdbid):
             pass
     return sampling, threshold, resolution, response.status_code, response.text
 
+def get_map_dimensions(emdbid):
+    """
+    Returns the map dimensions (col, row, sec), in voxels, from an EMDB map.
+    Used to estimate how much memory is needed to import the map (see
+    resourceManager.computeImportMemory).
+    """
+    url_rest_api = 'https://www.ebi.ac.uk/emdb/api/entry/%s' % emdbid
+    print("Getting EMD-%s map dimensions..." % emdbid)
+    col, row, sec = None, None, None
+    response = requests.get(url_rest_api)
+
+    if response.status_code == 200:
+        json_results = response.json()
+        try:
+            dimensions = json_results["map"]["dimensions"]
+            col = int(dimensions["col"])
+            row = int(dimensions["row"])
+            sec = int(dimensions["sec"])
+        except:
+            pass
+    return col, row, sec
+
 def has_halfmaps(emdbid):
     """
     Checks if an EMDB map has half-maps associated
@@ -55,25 +85,84 @@ def has_halfmaps(emdbid):
         return False
     return True
 
+# Mirrors with the same layout (structures/EMD-XXXXX/other/<file>). The EBI FTP
+# may refuse connections under load, so fall back to the wwPDB mirror.
+HALFMAP_MIRRORS = [
+    'https://ftp.ebi.ac.uk/pub/databases/emdb/structures/EMD-%s/other/%s',
+    'https://files.wwpdb.org/pub/emdb/structures/EMD-%s/other/%s',
+]
+
+
+def _get_json_with_retries(url, attempts=5, timeout=60):
+    """GET a JSON document retrying with exponential backoff."""
+    last_error = None
+    for attempt in range(attempts):
+        try:
+            response = requests.get(url, timeout=timeout)
+            response.raise_for_status()
+            return response.json()
+        except (requests.RequestException, ValueError) as e:
+            last_error = e
+            wait = min(10 * 2 ** attempt, 120)
+            print("Request to %s failed (%s). Retry %d/%d in %ds" % (url, e, attempt + 1, attempts, wait))
+            time.sleep(wait)
+    raise last_error
+
+
+def _download_file(url, dest, timeout=120, chunk=1024 * 1024):
+    """Streams url into dest and checks that the size matches Content-Length."""
+    tmp = dest + '.part'
+    with requests.get(url, stream=True, timeout=timeout) as response:
+        response.raise_for_status()
+        expected = response.headers.get('Content-Length')
+        received = 0
+        with open(tmp, 'wb') as f:
+            for block in response.iter_content(chunk_size=chunk):
+                f.write(block)
+                received += len(block)
+    if expected is not None and received != int(expected):
+        os.remove(tmp)
+        raise IOError("incomplete download: got only %d out of %s bytes" % (received, expected))
+    os.replace(tmp, dest)
+
+
+def download_file_with_mirrors(emdbid, map_gz_name, dest, rounds=4):
+    """
+    Downloads an EMDB 'other' file trying every mirror in each round, with
+    exponential backoff between rounds.
+    """
+    last_error = None
+    for rnd in range(rounds):
+        for template in HALFMAP_MIRRORS:
+            map_url = template % (emdbid, map_gz_name)
+            print('Downloading file from %s' % map_url)
+            try:
+                _download_file(map_url, dest)
+                return
+            except (requests.RequestException, IOError, OSError) as e:
+                last_error = e
+                print('Download failed (%s)' % e)
+        wait = min(15 * 2 ** rnd, 180)
+        print('All mirrors failed, round %d/%d. Retrying in %ds' % (rnd + 1, rounds, wait))
+        time.sleep(wait)
+    raise last_error
+
+
 def download_emdb_halfmaps(emdbid, directory):
     """
     Downloads half-maps associated to an EMDB map
     """
     url_supplement_info_rest_api = 'https://www.ebi.ac.uk/emdb/api/entry/supplement/%s' % emdbid
-    json_results = requests.get(url_supplement_info_rest_api).json()
+    json_results = _get_json_with_retries(url_supplement_info_rest_api)
     half_maps = [json_results['interpretation']['half_map_list']['half_map'][0]['file'], json_results['interpretation']['half_map_list']['half_map'][1]['file']]
-
-    url_ftp_other = 'ftp://ftp.ebi.ac.uk/pub/databases/emdb/structures/EMD-%s/other/%s'
 
     print("Downloading associated halfmaps...")
 
     for map_gz_name in half_maps:
-        map_url = url_ftp_other % (emdbid, map_gz_name)
         map_name = map_gz_name.replace('.gz', '')
         noCompressName = os.path.join(directory, map_name)
         compressName = os.path.join(directory, map_gz_name)
-        print('Downloading file from %s' % map_url)
-        urllib.request.urlretrieve(map_url, filename=compressName)
+        download_file_with_mirrors(emdbid, map_gz_name, compressName)
         gunzip(compressName, noCompressName)
 
     return half_maps
@@ -125,6 +214,46 @@ def proper_map_axis_order(emdbid):
     except:
         return False
     return True
+
+def get_map_origin_xyz(fnMap):
+    """
+    Returns the (x, y, z) coordinates, in Angstroms, of the first voxel of a CCP4/MRC map, i.e. the
+    origin shifts as Scipion uses them.
+
+    The header fields NCSTART/NRSTART/NSSTART are given in column/row/section order, which is
+    only x/y/z when MAPC/MAPR/MAPS = 1/2/3. Scipion's EMDB import (pwem fetch_emdb_map) takes the
+    EMDB origin (col, row, sec) as if it were (x, y, z), so maps stored with another axis order
+    (e.g. EMD-31078, MAPC/MAPR/MAPS = 3/2/1) end up shifted and the atomic model falls outside
+    the map. Here the start values are permuted to x/y/z using MAPC/MAPR/MAPS.
+    Returns None if the header cannot be interpreted.
+    """
+    import struct
+    with open(fnMap, 'rb') as f:
+        header = f.read(224)
+    if len(header) < 224:
+        return None
+    for endian in ('<', '>'):
+        mapcrs = struct.unpack(endian + '3i', header[64:76])
+        if sorted(mapcrs) == [1, 2, 3]:
+            break
+    else:
+        return None
+    start = struct.unpack(endian + '3i', header[16:28])
+    gridXYZ = struct.unpack(endian + '3i', header[28:40])
+    cellXYZ = struct.unpack(endian + '3f', header[40:52])
+    originXYZ = struct.unpack(endian + '3f', header[196:208])
+    if any(g <= 0 for g in gridXYZ):
+        return None
+    samplingXYZ = [c / g for c, g in zip(cellXYZ, gridXYZ)]
+
+    # MRC2014: the ORIGIN field (already in x, y, z and Angstroms) takes precedence when it is set
+    if any(o != 0 for o in originXYZ) and not any(o != o for o in originXYZ):
+        return tuple(float(o) for o in originXYZ)
+
+    startXYZ = [0, 0, 0]
+    for crsIdx, axis in enumerate(mapcrs):
+        startXYZ[axis - 1] = start[crsIdx]
+    return tuple(float(s * ts) for s, ts in zip(startXYZ, samplingXYZ))
 
 def gunzip(gzpath, path):
     gzf = gzip.open(gzpath)
