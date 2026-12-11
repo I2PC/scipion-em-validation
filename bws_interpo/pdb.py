@@ -1,5 +1,5 @@
 import os
-from Bio.PDB import MMCIFParser, PDBIO
+from Bio.PDB import MMCIFParser, PDBIO, MMCIFIO
 from io import StringIO
 
 def load_cif_as_pdb(cif_path: os.PathLike):
@@ -20,3 +20,12 @@ def load_cif_as_pdb(cif_path: os.PathLike):
     pdb_buffer.close()
     
     return pdb_contents
+
+
+def write_minimal_cif(cif_path: os.PathLike, out_path: os.PathLike):
+    """Rewrite a mmCIF keeping only _atom_site (any chain id length, any number of atoms)"""
+    parser = MMCIFParser(QUIET=True)
+    structure = parser.get_structure("structure", str(cif_path))
+    cif_io = MMCIFIO()
+    cif_io.set_structure(structure)
+    cif_io.save(str(out_path))

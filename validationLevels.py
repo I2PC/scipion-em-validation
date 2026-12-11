@@ -46,6 +46,7 @@ import configparser
 
 from tools.utils import saveIntermediateData
 from bws_interpo.convert_eval_results import convert as convert_to_bws
+from bws_interpo.summary import write_summary as write_bws_summary
 
 
 config = configparser.ConfigParser()
@@ -925,27 +926,43 @@ else:  # go ahead
         # Convert results to BWS compatible format
         print("Convert results to 3DBionotes format ...")
         # (protocol, volume, intermediate data key, label)
-        # convert_to_bws writes <protocol>.atom.pdb (per-atom values) and the "(VRS)" json in the project root;
-        # both are registered so they are kept in hilbert-tres (the .atom.pdb is needed for per-atom consensus)
+        # convert_to_bws writes <protocol>.atom.pdb (or <protocol>.atom.cif for models that do not fit the
+        # PDB format) with the value per atom, and the "(VRS)" json in the project root; both are registered
+        # so they are kept in hilbert-tres (the per-atom file is needed for the local resolution consensus)
         bwsConversions = [
             ("XmippProtDeepRes", "deepRes_resolution_originalSize.vol", 'deepRes', 'DeepRes'),
             ("XmippProtMonoRes", "monoresResolutionMap.mrc", 'monoRes', 'MonoRes'),
             ("BsoftProtBlocres", "resolutionMap.map", 'blocRes', 'BlocRes'),
             ("XmippProtValFit", "diferencia.map", 'FSCQ', 'FSC-Q'),
         ]
+        # MonoRes/BlocRes only exist with level 1, FSC-Q needs half maps, DeepRes needs 2-13 A
+        runClasses = {run.getClassName() for run in project.getRuns()}
         for bwsProtocol, bwsVolume, dataKey, label in bwsConversions:
+            if bwsProtocol not in runClasses:
+                print(f"{label} was not run for this entry: nothing to convert")
+                continue
             try:
                 json_path = convert_to_bws(bwsProtocol, project_root=project.getPath(), volume=bwsVolume)
                 if json_path:
                     saveIntermediateData(report.getReportDir(), dataKey, True,
                                          '%s_resolution_json' % dataKey, str(json_path),
                                          '%s resolutions in json format' % dataKey)
-                atom_pdb_path = os.path.join(project.getPath(), '%s.atom.pdb' % bwsProtocol)
-                if os.path.exists(atom_pdb_path):
-                    saveIntermediateData(report.getReportDir(), dataKey, True,
-                                         '%s_resolution_atom_pdb' % dataKey, atom_pdb_path,
-                                         '%s value per atom (occupancy column) in pdb format' % dataKey)
+                for ext, fmt in (('pdb', 'pdb'), ('cif', 'mmCIF')):
+                    atom_path = os.path.join(project.getPath(), '%s.atom.%s' % (bwsProtocol, ext))
+                    if os.path.exists(atom_path):
+                        saveIntermediateData(report.getReportDir(), dataKey, True,
+                                             '%s_resolution_atom_%s' % (dataKey, ext), atom_path,
+                                             '%s value per atom (occupancy column) in %s format' % (dataKey, fmt))
             except Exception as e:
                 print(f"Failed to save {label}: {e}")
+
+        # Per-entry summary for 3DBionotes (BWS): reads the files above plus the MapQ/DAQ EMV json
+        try:
+            summary_path = write_bws_summary(project.getPath(), levels=",".join(sorted(levels)))
+            if summary_path:
+                saveIntermediateData(report.getReportDir(), 'bws', True, 'summary', str(summary_path),
+                                     'Summary of the per-residue results for 3DBionotes in json format')
+        except Exception as e:
+            print(f"Failed to save BWS summary: {e}")
 
     report.closeReport(MAPRESOLUTION, IS_TEST, store_intermediate_data, intermediate_data_final_path)
