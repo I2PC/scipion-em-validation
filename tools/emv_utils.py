@@ -1,63 +1,86 @@
 import os
 import time
+import statistics
+from collections import OrderedDict
+
+from Bio.PDB.MMCIF2Dict import MMCIF2Dict
+
 from .utils import *
 
+# Per-residue scores are computed with the same method as the "(VRS)" JSON files
+# (bws_interpo/bws.py: median of the atom values of each residue), keeping the EMV header.
+#  - MapQ: per-atom Q score in the B-factor column of the *__Q__map.pdb file
+#  - DAQ: per-residue score in the _scipion_attributes section of outputStructure.cif
+#         (spec "chain:resSeq"); the residue name is taken from _atom_site
 
-def get_chains_data(data_file):
-    logger.info('Process data file %s ' % data_file)
+
+def _residue_medians(records):
+    """
+    records: iterable of (chain, resSeqName, resSeqNumber, value) in file order
+    returns the EMV "chains" list with the median value per residue
+    """
+    chains = OrderedDict()
+    for chain, resName, resNumber, value in records:
+        residues = chains.setdefault(chain, OrderedDict())
+        residues.setdefault(resNumber, [resName, []])[1].append(value)
+
     chains_data = []
-    with open(data_file) as f:
-        lines_data = f.readlines()
-
-        chain_data = {}
-        current_chain = ""
-        chain_data["seqData"] = []
-        current_residue = 0
-        for line in lines_data:
-            if (line.startswith('ATOM') or line.startswith('HETATM')):
-                # read fields
-                if data_file.endswith('.cif'):
-                    # 0....v...10....v...20....v...30....v...40....v...50....v...60....v...70....v...80
-                    # 0....v....|....v....|....v....|....v....|....v....|....v....|....v....|....v....|
-                    # ATOM   5     C CB  . ALA A ? 1    ? 170.295 248.560 191.843 1.0 113.32 27   A 1 
-                    # ATOM   6     N N   . TYR A ? 2    ? 172.140 246.771 194.388 1.0 110.06 28   A 1 
-                    group_PDB, id, type_symbol, label_atom_id, label_alt_id, \
-                        label_comp_id, label_asym_id, label_entity_id, label_seq_id, pdbx_PDB_ins_code,  \
-                        Cartn_x, Cartn_y, Cartn_z, occupancy, score, auth_seq_id, auth_asym_id, pdbx_PDB_model_num = line.split()
-                else: 
-                    # data_file.endswith('.pdb')
-                    # 0....v...10....v...20....v...30....v...40....v...50....v...60....v...70....v...80
-                    # 0....v....|....v....|....v....|....v....|....v....|....v....|....v....|....v....|
-                    # ATOM      5  CB  ALA A  27     -33.115  45.027 -15.108  1.00  0.00           C
-                    # ATOM      6  N   TYR A  28     -31.270  43.238 -12.563  1.00  0.00           N
-                    label_comp_id = line[17:20] # residue name
-                    label_asym_id = line[21:23] # chain name (provided by the author)
-                    label_seq_id = line[23:26] # residue seq number (provided by the author)
-                    score = line[60:66] # score mean value for the whole residue
-
-                # skip data for atoms in the same residue
-                if current_residue == label_seq_id:
-                    continue
-
-                residue_data = {
-                    "resSeqName": label_comp_id,
-                    "resSeqNumber": label_seq_id,
-                }
-                residue_data["scoreValue"] = score
-                chain_data["seqData"].append(residue_data)                    
-                current_residue = label_seq_id
-
-                if current_chain != label_asym_id or line == lines_data[-1]:
-                    if current_chain:
-                        # save current chain data
-                        chains_data.append(chain_data)
-                    # start new chain data set
-                    chain_data = {}
-                    chain_data["name"] = label_asym_id
-                    chain_data["seqData"] = []
-                    current_chain = label_asym_id
-
+    for chain, residues in chains.items():
+        seqData = [{"resSeqName": resName,
+                    "resSeqNumber": resNumber,
+                    "scoreValue": statistics.median(values)}
+                   for resNumber, (resName, values) in residues.items()]
+        chains_data.append({"name": chain, "seqData": seqData})
     return chains_data
+
+
+def _pdb_atom_records(pdb_file):
+    """ (chain, resName, resSeq, Q) for every ATOM line; Q is in the B-factor column (61-66) """
+    with open(pdb_file) as f:
+        for line in f:
+            if not line.startswith('ATOM'):
+                continue
+            try:
+                value = float(line[60:66])
+            except ValueError:
+                continue
+            yield line[21].strip(), line[17:20].strip(), int(line[22:26]), value
+
+
+def _cif_attribute_records(cif_file, attr_name):
+    """ (chain, resName, resSeq, value) for every _scipion_attributes row named attr_name """
+    cif = MMCIF2Dict(cif_file)
+
+    def as_list(key):
+        v = cif.get(key, [])
+        return v if isinstance(v, list) else [v]
+
+    # residue names from the atomic model, indexed by author and label chain/number
+    resNames = {}
+    for key_chain, key_seq in (('_atom_site.label_asym_id', '_atom_site.label_seq_id'),
+                               ('_atom_site.auth_asym_id', '_atom_site.auth_seq_id')):
+        for chain, seq, comp in zip(as_list(key_chain), as_list(key_seq), as_list('_atom_site.label_comp_id')):
+            resNames[(chain, seq)] = comp
+
+    for name, spec, value in zip(as_list('_scipion_attributes.name'),
+                                 as_list('_scipion_attributes.specifier'),
+                                 as_list('_scipion_attributes.value')):
+        if name != attr_name:
+            continue
+        try:
+            chain, seq = spec.split('@')[0].split(':')
+            yield chain, resNames.get((chain, seq), '?'), int(seq), float(value)
+        except ValueError:
+            continue
+
+
+def get_chains_data(data_file, method):
+    logger.info('Process data file %s ' % data_file)
+    if method == 'DAQ':
+        records = _cif_attribute_records(data_file, 'DAQ_score')
+    else:
+        records = _pdb_atom_records(data_file)
+    return _residue_medians(records)
 
 
 def get_emv_data_header(emdbId, pdbId, method, proc_date):
@@ -83,6 +106,10 @@ def get_emv_data_header(emdbId, pdbId, method, proc_date):
 
 
 def convert_2_json(emdb_Id, pdbdb_Id, method, input_file, output_file):
+    """
+    method 'mapq': input_file is the *__Q__map.pdb written by MapQ
+    method 'daq': input_file is the outputStructure.cif written by the DAQ protocol
+    """
     if method.lower() == 'mapq':
         method = 'MapQ'
     elif method.lower() == 'daq':
@@ -90,14 +117,12 @@ def convert_2_json(emdb_Id, pdbdb_Id, method, input_file, output_file):
     else:
         print('Invalid method %s. Must be "mapq" or "daq"' % method)
         return
-    print('%s: Convert a EMV PDB-like file %s to a JSON file %s' % (method, input_file, output_file))
-    
+    print('%s: Convert %s to a EMV JSON file %s' % (method, input_file, output_file))
+
     proc_date = time.strftime('%Y-%m-%d',
                               time.gmtime(os.path.getmtime(input_file)))
     emv_data = get_emv_data_header(emdb_Id, pdbdb_Id, method, proc_date)
-    emv_data["chains"] = []
-    chains_data = get_chains_data(input_file)
-    emv_data["chains"] = chains_data
+    emv_data["chains"] = get_chains_data(input_file, method)
 
     path = os.path.dirname(output_file)
     filename = os.path.basename(output_file)

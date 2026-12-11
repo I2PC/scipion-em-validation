@@ -924,44 +924,28 @@ else:  # go ahead
     if IS_EMDB_ENTRY and "A" in levels:
         # Convert results to BWS compatible format
         print("Convert results to 3DBionotes format ...")
-        try:
-            deepres_json_path = convert_to_bws("XmippProtDeepRes", project_root=project.getPath(),
-                                               volume="deepRes_resolution_originalSize.vol")
-            if deepres_json_path:
-                saveIntermediateData(report.getReportDir(), 'deepRes', True,
-                                     'deepRes_resolution_json', str(deepres_json_path),
-                                     'deepRes resolutions in json format')
-        except Exception as e:
-            print(f"Failed to save DeepRes: {e}")
-
-        try:
-            monores_json_path = convert_to_bws("XmippProtMonoRes", project_root=project.getPath(),
-                                               volume="monoresResolutionMap.mrc")
-            if monores_json_path:
-                saveIntermediateData(report.getReportDir(), 'monoRes', True,
-                                     'monoRes_resolution_json', str(monores_json_path),
-                                     'monoRes resolutions in json format')
-        except Exception as e:
-            print(f"Failed to save MonoRes: {e}")
-
-        try:
-            blocres_json_path = convert_to_bws("BsoftProtBlocres", project_root=project.getPath(),
-                                               volume="resolutionMap.map")
-            if blocres_json_path:
-                saveIntermediateData(report.getReportDir(), 'blocRes', True,
-                                     'blocRes_resolution_json', str(blocres_json_path),
-                                     'blocRes resolutions in json format')
-        except Exception as e:
-            print(f"Failed to save BlocRes: {e}")
-
-        try:
-            fscq_json_path = convert_to_bws("XmippProtValFit", project_root=project.getPath(),
-                                            volume="diferencia.map")
-            if fscq_json_path:
-                saveIntermediateData(report.getReportDir(), 'FSCQ', True,
-                                     'FSCQ_resolution_json', str(fscq_json_path),
-                                     'FSCQ resolutions in json format')
-        except Exception as e:
-            print(f"Failed to save FSC-Q: {e}")
+        # (protocol, volume, intermediate data key, label)
+        # convert_to_bws writes <protocol>.atom.pdb (per-atom values) and the "(VRS)" json in the project root;
+        # both are registered so they are kept in hilbert-tres (the .atom.pdb is needed for per-atom consensus)
+        bwsConversions = [
+            ("XmippProtDeepRes", "deepRes_resolution_originalSize.vol", 'deepRes', 'DeepRes'),
+            ("XmippProtMonoRes", "monoresResolutionMap.mrc", 'monoRes', 'MonoRes'),
+            ("BsoftProtBlocres", "resolutionMap.map", 'blocRes', 'BlocRes'),
+            ("XmippProtValFit", "diferencia.map", 'FSCQ', 'FSC-Q'),
+        ]
+        for bwsProtocol, bwsVolume, dataKey, label in bwsConversions:
+            try:
+                json_path = convert_to_bws(bwsProtocol, project_root=project.getPath(), volume=bwsVolume)
+                if json_path:
+                    saveIntermediateData(report.getReportDir(), dataKey, True,
+                                         '%s_resolution_json' % dataKey, str(json_path),
+                                         '%s resolutions in json format' % dataKey)
+                atom_pdb_path = os.path.join(project.getPath(), '%s.atom.pdb' % bwsProtocol)
+                if os.path.exists(atom_pdb_path):
+                    saveIntermediateData(report.getReportDir(), dataKey, True,
+                                         '%s_resolution_atom_pdb' % dataKey, atom_pdb_path,
+                                         '%s value per atom (occupancy column) in pdb format' % dataKey)
+            except Exception as e:
+                print(f"Failed to save {label}: {e}")
 
     report.closeReport(MAPRESOLUTION, IS_TEST, store_intermediate_data, intermediate_data_final_path)
